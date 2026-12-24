@@ -3,11 +3,13 @@
 Delivery guarantees:
 
 * Kafka gives **at-least-once** (manual offset commit only after a batch is
-  durably written to Elasticsearch).
+  durably written to Elasticsearch). A batch that cannot be written is rewound
+  and read again, however long Elasticsearch is unavailable.
 * The version-guarded upsert in :class:`PageRepository` makes reprocessing
   **effectively-once** in the index.
 
-Poison messages are routed to a DLQ so one bad event cannot wedge the stream.
+Poison messages (unparseable, or rejected by Elasticsearch as invalid) are
+routed to a DLQ so one bad event cannot wedge the stream.
 Replayable backfill is achieved by resetting this consumer group's offsets
 (see the Makefile ``replay`` target).
 """
@@ -17,14 +19,15 @@ from __future__ import annotations
 import json
 import time
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Message
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
+from elasticsearch.helpers import BulkIndexError
 
 from pulsesearch_common.config import KafkaSettings
 from pulsesearch_common.logging import configure_logging
 from pulsesearch_common.metrics import CDC_EVENTS_CONSUMED, SYNC_FAILURES
 
 from .handlers import DebeziumEventParser
-from .pipeline import EnrichmentPipeline
+from .pipeline import EnrichmentPipeline, PipelineResult
 from .sink import DeadLetterQueue, ElasticsearchSink
 
 log = configure_logging("worker.consumer")
@@ -92,22 +95,45 @@ class SyncConsumer:
 
     def _process_batch(self, batch: list[Message]) -> None:
         events = []
+        messages_by_id: dict[str, list[Message]] = {}
         for msg in batch:
             event = self._parse_message(msg)
             if event is not None:
                 CDC_EVENTS_CONSUMED.labels(op=event.op.value).inc()
                 events.append(event)
+                messages_by_id.setdefault(event.doc_id, []).append(msg)
 
         if events:
             result = self._pipeline.process(events)
-            if not self._write_with_retries(result, batch):
-                # Offsets stay uncommitted so the batch is redelivered after a
-                # brief pause (transient ES outages should not create holes).
+            if not self._write_with_retries(result, messages_by_id):
+                self._rewind(batch)
                 time.sleep(2.0)
                 return
 
-        # Commit only after the whole batch has been handled (at-least-once).
-        self._consumer.commit(asynchronous=False)
+        # Commit only after the whole batch has been handled (at-least-once),
+        # and only this batch: a bare commit() covers everything polled so far,
+        # including another partition's messages that were rewound.
+        next_offsets = {(m.topic(), m.partition()): m.offset() + 1 for m in batch}
+        self._consumer.commit(
+            offsets=[TopicPartition(t, p, o) for (t, p), o in next_offsets.items()],
+            asynchronous=False,
+        )
+
+    def _rewind(self, batch: list[Message]) -> None:
+        """Move back to the start of ``batch`` so the next poll reads it again.
+
+        Leaving offsets uncommitted is not enough: poll() has already moved
+        past the batch, and the next commit would skip it for good. If a
+        partition was lost meanwhile, seek() raises and the worker restarts
+        from the last committed offset, which is also safe.
+        """
+
+        first: dict[tuple[str, int], int] = {}
+        for msg in batch:
+            key = (msg.topic(), msg.partition())
+            first[key] = min(msg.offset(), first.get(key, msg.offset()))
+        for (topic, partition), offset in first.items():
+            self._consumer.seek(TopicPartition(topic, partition, offset))
 
     def _parse_message(self, msg: Message):
         raw = msg.value()
@@ -125,7 +151,9 @@ class SyncConsumer:
             log.warning("routed message to DLQ", extra={"error": str(exc)})
             return None
 
-    def _write_with_retries(self, result, batch: list[Message]) -> bool:
+    def _write_with_retries(
+        self, result: PipelineResult, messages_by_id: dict[str, list[Message]]
+    ) -> bool:
         """Return True when the batch is safe to commit."""
 
         attempt = 0
@@ -134,19 +162,23 @@ class SyncConsumer:
                 self._sink.write(result)
                 return True
             except Exception as exc:
+                rejected = _rejected_documents(exc)
+                if rejected:
+                    # Retrying cannot help these. Set them aside, then write
+                    # the rest again (idempotent, thanks to the version guard).
+                    SYNC_FAILURES.labels(stage="write").inc()
+                    self._dead_letter(rejected, messages_by_id)
+                    result.upserts = [d for d in result.upserts if d.id not in rejected]
+                    for doc_id in rejected:
+                        result.source_ts_ms_by_id.pop(doc_id, None)
+                    continue
                 attempt += 1
                 SYNC_FAILURES.labels(stage="write").inc()
                 if attempt >= self._max_write_retries:
                     log.error(
-                        "write failed after retries; holding offsets (no commit)",
+                        "write failed after retries; batch will be read again",
                         extra={"attempts": attempt, "error": str(exc)},
                     )
-                    # Preserve the failing payloads for inspection, but do not
-                    # commit — avoiding permanent index holes from brief outages.
-                    for msg in batch:
-                        if msg.value() is not None:
-                            self._dlq.publish(msg.value(), error=f"write: {exc}", key=msg.key())
-                    self._dlq.flush()
                     return False
                 backoff = min(2**attempt * 0.5, 15.0)
                 log.warning(
@@ -155,12 +187,38 @@ class SyncConsumer:
                 )
                 time.sleep(backoff)
 
+    def _dead_letter(
+        self, rejected: dict[str, object], messages_by_id: dict[str, list[Message]]
+    ) -> None:
+        for doc_id, reason in rejected.items():
+            for msg in messages_by_id[doc_id]:
+                self._dlq.publish(msg.value(), error=f"write: {reason}", key=msg.key())
+            log.warning("routed document to DLQ", extra={"doc_id": doc_id, "error": str(reason)})
+        self._dlq.flush()
+
     def _shutdown(self) -> None:
         try:
             self._dlq.flush()
         finally:
             self._consumer.close()
             log.info("consumer closed")
+
+
+def _rejected_documents(exc: Exception) -> dict[str, object]:
+    """Documents Elasticsearch refused as invalid (HTTP 400), with the reason.
+
+    Empty when anything in the failure might succeed later (429, 5xx, a missing
+    index), so the caller retries the whole batch instead of dropping data.
+    """
+
+    if not isinstance(exc, BulkIndexError):
+        return {}
+    items = [e.get("index", {}) for e in exc.errors]
+    # Version conflicts are expected under replay and are not failures.
+    failed = [i for i in items if i.get("status") != 409]
+    if any(i.get("status") != 400 for i in failed):
+        return {}
+    return {i["_id"]: i.get("error") for i in failed}
 
 
 def _unwrap(envelope: dict) -> dict | None:
